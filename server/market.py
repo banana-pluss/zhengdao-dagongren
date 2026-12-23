@@ -101,7 +101,9 @@ def settle(listing_id, cid, cancel=False):
         cur.execute("INSERT INTO market_transactions(listing_id,seller_id,buyer_id,price,fee) "
                     "VALUES(%s,%s,%s,%s,%s)", (listing_id,seller,cid,price,fee))
         for owner,amount,reason in ((cid,-price,'market_buy'),(seller,price-fee,'market_sell')):
-            cur.execute("UPDATE characters SET performance_points=performance_points+%s WHERE id=%s",
-                        (amount,owner))
+            # 卖家收入计入累计绩效（财富等级依据），买家支出不计
+            extra = ",total_performance=total_performance+%s" % amount if reason == 'market_sell' else ""
+            cur.execute("UPDATE characters SET performance_points=performance_points+%s"+extra+" WHERE id=%s",
+                        (amount,owner) if not extra else (amount,amount,owner))
             cur.execute("INSERT INTO points_ledger(character_id,change_type,amount,balance_after,ref_id) "
                         "VALUES(%s,%s,%s,%s,%s)",(owner,reason,amount,balances[owner]+amount,str(listing_id)))

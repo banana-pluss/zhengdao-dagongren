@@ -26,6 +26,25 @@ import market
 
 app = FastAPI(title="证道打工人 API", version="0.3", docs_url=None, redoc_url=None, openapi_url=None)
 # Single-worker deployment. Serialize gameplay operations that read a save before writing it.
+
+# 证书技能说明：主动技按口才概率触发、伤害×1.5；被动技常驻计入战力分（不参与回合技触发）
+SKILL_DESC = {
+    "acc_c": "主动·报表直击：按口才概率发动，本次伤害 ×1.5，再追加 专业×2 的属性伤害（专业越高越疼）。",
+    "builder_c": "主动·安全帽盾：按口才概率发动，本次伤害 ×1.5，再追加 体力×2.5 的属性伤害（血牛流核心）。",
+    "chef_c": "主动·颠勺三连：按口才概率发动，本次伤害 ×1.5，再追加 体力×3 的属性伤害。",
+    "civil_c": "主动·规则压制：按口才概率发动，本次伤害 ×1.5，再追加 精力×2.5 的属性伤害。",
+    "doctor_c": "主动·回血处方：按口才概率发动，回复 体力×8 的血量，并轻补一刀（×1.2，奶盾流）。",
+    "faka": "主动·法条压制：按口才概率发动，本次伤害 ×1.5，再追加 口才×2.5 的属性伤害。",
+    "fin_c": "主动·K线预判：按口才概率发动，本次伤害 ×1.5，再追加 运气×3 的属性伤害（欧皇专属）。",
+    "rider_c": "主动·闪电送单：按口才概率发动，本次伤害 ×1.5，再追加 精力×3 的属性伤害。",
+    "ruankao_c": "主动·键盘连击：按口才概率发动，本次伤害 ×1.5，再追加 专业×2.5 的属性伤害；被动·bug免疫：常驻生效，计入战力分。",
+    "teacher_c": "主动·板书鼓舞：按口才概率发动，本次伤害 ×1.5，再追加 口才×3 的属性伤害。",
+    "chef_h": "被动·火候掌控：常驻生效，计入战力分（当前版本被动不单独触发回合技）。",
+    "lawyer_h": "被动·庭辩加成：常驻生效，计入战力分（当前版本被动不单独触发回合技）。",
+    "ruankao_h": "主动·架构重构：按口才概率发动，本次伤害 ×1.5，再追加 专业×3 的属性伤害。",
+    "pmp": "被动·进度掌控：常驻生效，计入战力分（当前版本被动不单独触发回合技）。",
+    "cpa": "被动·真实伤害穿透：常驻生效，计入战力分（当前版本被动不单独触发回合技）。",
+}
 game_actions = asyncio.Lock()
 password_jobs = asyncio.Semaphore(3)
 recent = OrderedDict()
@@ -159,10 +178,16 @@ def load_state(c: dict) -> dict:
     e_cap = config.TEST_ENERGY if test else game.max_energy(c["attr_energy"], int(r.get("energy_bonus", 0)), monthly)
     # 当前等级对应的练级场所（可打的最高场所；越级不可，可回头刷低级）
     zone = db.one(
-        "SELECT * FROM training_zones WHERE min_level<=%s ORDER BY min_level DESC LIMIT 1",
+        "SELECT tz.*, m.name AS drop_material_name FROM training_zones tz "
+        "LEFT JOIN materials m ON m.code=tz.drop_material_code COLLATE utf8mb4_unicode_ci "
+        "WHERE tz.min_level<=%s ORDER BY tz.min_level DESC LIMIT 1",
         (c["level"],),
     )
-    zones = db.many("SELECT * FROM training_zones ORDER BY min_level")
+    zones = db.many(
+        "SELECT tz.*, m.name AS drop_material_name FROM training_zones tz "
+        "LEFT JOIN materials m ON m.code=tz.drop_material_code COLLATE utf8mb4_unicode_ci ORDER BY tz.min_level"
+    )
+    zones = [dict(z, unlocked=(c["level"] >= z["min_level"])) for z in zones]
     signed_today = bool(c["last_signin_date"] and c["last_signin_date"] >= game_day)
     return {
         "tradeable": market.inventory(c["id"]),
@@ -237,8 +262,10 @@ def add_exp(cur, c: dict, amount: int):
                 cur.execute("INSERT IGNORE INTO character_talents(character_id,talent_id) VALUES(%s,%s)", (c["id"], t["id"]))
     # 境界自动晋升
     realm = db.one("SELECT * FROM realms WHERE min_level<=%s ORDER BY min_level DESC LIMIT 1", (level,))
-    # 战力重算
-    EquipAtk = db.one("SELECT COALESCE(SUM(e.base_attack),0) a FROM character_equipment ce JOIN equipment e ON ce.equipment_id=e.id WHERE ce.character_id=%s AND ce.is_equipped=1", (c["id"],))["a"]
+    # 战力重算（装备攻击含锻造加成）
+    equip_rows = db.many("SELECT e.base_attack, e.rarity, ce.forge_level FROM character_equipment ce "
+                         "JOIN equipment e ON ce.equipment_id=e.id WHERE ce.character_id=%s AND ce.is_equipped=1", (c["id"],))
+    EquipAtk = sum(game.effective_attack(r["base_attack"], r["rarity"], r["forge_level"]) for r in equip_rows)
     cert_n = db.one("SELECT COUNT(*) n FROM character_certs WHERE character_id=%s AND status=1", (c["id"],))["n"]
     ps = game.power_score(level, attrs, cert_n, EquipAtk)
     cur.execute(
@@ -395,8 +422,9 @@ def signin(aid: int = Depends(current_account)):
     perf = reward["performance"]
     with db.tx() as cur:
         cur.execute(
-            "UPDATE characters SET signin_days=%s,last_signin_date=%s,performance_points=performance_points+%s WHERE id=%s",
-            (day_in_cycle, game_day, perf, c["id"]),
+            "UPDATE characters SET signin_days=%s,last_signin_date=%s,performance_points=performance_points+%s,"
+            "total_performance=total_performance+%s WHERE id=%s",
+            (day_in_cycle, game_day, perf, perf, c["id"]),
         )
         cur.execute(
             "INSERT INTO points_ledger(character_id,change_type,amount,balance_after) VALUES(%s,'signin',%s,%s)",
@@ -424,7 +452,10 @@ def signin(aid: int = Depends(current_account)):
 def list_zones(aid: int = Depends(current_account)):
     """练级场所列表（唯一修为来源的载体，按等级门槛自动开放）。"""
     c = get_char(aid)
-    zones = db.many("SELECT * FROM training_zones ORDER BY min_level")
+    zones = db.many(
+        "SELECT tz.*, m.name AS drop_material_name FROM training_zones tz "
+        "LEFT JOIN materials m ON m.code=tz.drop_material_code COLLATE utf8mb4_unicode_ci ORDER BY tz.min_level"
+    )
     return [dict(z, unlocked=(c["level"] >= z["min_level"])) for z in zones]
 
 
@@ -432,7 +463,20 @@ def list_zones(aid: int = Depends(current_account)):
 
 @app.get("/api/certs")
 def list_certs(aid: int = Depends(current_account)):
-    return db.many("SELECT * FROM certs ORDER BY job_code,tier,sort_order")
+    rows = db.many("SELECT * FROM certs ORDER BY job_code,tier,sort_order")
+    out = []
+    for r in rows:
+        scale = None
+        for seg in (r["skill_unlock"] or "").split("/"):
+            if seg.startswith("主动"):
+                sname = seg.split("：", 1)[-1].strip()
+                sc = game.SKILL_SCALE.get(sname)
+                if sc:
+                    scale = {"attr": sc[0], "attr_cn": game.ATTR_CN[sc[0]],
+                             "factor": sc[1], "heal": sname == game.HEAL_SKILL}
+                break
+        out.append(dict(r, skill_desc=SKILL_DESC.get(r["code"], r["skill_unlock"] or ""), scale=scale))
+    return out
 
 
 @app.post("/api/exam/{cert_code}")
@@ -462,8 +506,11 @@ def take_exam(cert_code: str, aid: int = Depends(current_account)):
         # 入门证 → 自动获得职业方向（零选择）；考证不改修为（修为只从打斗出）
         if cert["is_entry"] and not c["job_code"]:
             cur.execute("UPDATE characters SET job_code=%s WHERE id=%s", (cert["job_code"], c["id"]))
-    job_name = cert["job_code"] or ""
-    return {"ok": True, "msg": f"叮！花 {cost} 绩效拿下【{cert['name']}】，解锁技能。", "skill": cert["skill_unlock"], "job": job_name, "cost": cost}
+    job_row = db.one("SELECT name FROM jobs WHERE code=%s", (cert["job_code"],)) if cert["job_code"] else None
+    job_name = job_row["name"] if job_row else ""
+    skill_desc = SKILL_DESC.get(cert_code, cert["skill_unlock"] or "")
+    return {"ok": True, "msg": f"叮！花 {cost} 绩效拿下【{cert['name']}】，解锁技能：{skill_desc}",
+            "skill": cert["skill_unlock"], "skill_desc": skill_desc, "job": job_name, "cost": cost}
 
 
 @app.post("/api/change-job/{job_code}")
@@ -483,29 +530,72 @@ def change_job(job_code: str, aid: int = Depends(current_account)):
     return {"ok": True, "msg": f"已转入【{job['name']}】方向。"}
 
 
+# ============ 精力丹（绩效点买精力，应急补充） ============
+
+PILL_COST = 200      # 一颗精力丹的绩效点价格
+PILL_RESTORE = 50    # 一颗回复的精力值
+
+
+@app.post("/api/energy/pill")
+def energy_pill(aid: int = Depends(current_account)):
+    """精力丹：花 200 绩效点回 50 精力（不超上限）。每日 5:00 仍自动回满，此为当日应急补充。"""
+    c = get_char(aid)
+    check_daily(c)
+    c = get_char(aid)
+    if is_test_account(aid):
+        raise HTTPException(400, "测试号精力无限，不用吃丹")
+    if c["performance_points"] < PILL_COST:
+        raise HTTPException(400, f"绩效点不够，吃一颗精力丹要 {PILL_COST} 点")
+    realm = db.one("SELECT energy_bonus FROM realms WHERE code=%s", (c["realm_code"],)) or {}
+    monthly = bool(c["monthly_card_until"] and c["monthly_card_until"] >= date.today())
+    cap = game.max_energy(c["attr_energy"], int(realm.get("energy_bonus", 0)), monthly)
+    restored = min(PILL_RESTORE, cap - c["current_energy"])
+    if restored <= 0:
+        raise HTTPException(400, "精力已满，不用吃丹")
+    with db.tx() as cur:
+        cur.execute(
+            "UPDATE characters SET performance_points=performance_points-%s, "
+            "current_energy=current_energy+%s WHERE id=%s",
+            (PILL_COST, restored, c["id"]),
+        )
+    return {"ok": True, "restored": restored, "cost": PILL_COST,
+            "energy": c["current_energy"] + restored, "max_energy": cap,
+            "msg": f"吃下精力丹，回复 {restored} 精力（-{PILL_COST} 绩效点）"}
+
+
 # ============ 战斗与 PvP ============
 
 @app.post("/api/battle")
-def battle(zone_code: str | None = None, aid: int = Depends(current_account)):
+def battle(zone_code: str | None = None, difficulty: str = "normal", aid: int = Depends(current_account)):
     """场所打斗（V0.3.2）：回合制真实打斗，胜负由武器/技能/五维决定，非战力比大小。"""
     import json
     c = get_char(aid)
     check_daily(c)
     c = get_char(aid)
     # 场所：默认当前等级对应的最高场所；可指定低级场所（回头刷），不可越级
-    zone = db.one("SELECT * FROM training_zones WHERE code=%s", (zone_code,)) if zone_code else \
-           db.one("SELECT * FROM training_zones WHERE min_level<=%s ORDER BY min_level DESC LIMIT 1", (c["level"],))
+    zone = db.one(
+        "SELECT tz.*, m.name AS drop_material_name FROM training_zones tz "
+        "LEFT JOIN materials m ON m.code=tz.drop_material_code COLLATE utf8mb4_unicode_ci WHERE tz.code=%s", (zone_code,)
+    ) if zone_code else db.one(
+        "SELECT tz.*, m.name AS drop_material_name FROM training_zones tz "
+        "LEFT JOIN materials m ON m.code=tz.drop_material_code COLLATE utf8mb4_unicode_ci "
+        "WHERE tz.min_level<=%s ORDER BY tz.min_level DESC LIMIT 1", (c["level"],)
+    )
     if not zone:
         raise HTTPException(404, "练级场所不存在")
     if c["level"] < zone["min_level"]:
         raise HTTPException(400, f"等级不足，需 Lv.{zone['min_level']} 才能进入【{zone['name']}】")
+    if difficulty not in game.DIFFICULTY:
+        difficulty = "normal"
+    diff = game.DIFFICULTY[difficulty]
     is_test = is_test_account(aid)
     if not is_test and c["current_energy"] < zone["energy_cost"]:
         raise HTTPException(400, "精力不足，明天 5:00 回满（或用绩效点买精力丹）")
-    equips = db.many("SELECT e.* FROM character_equipment ce JOIN equipment e ON ce.equipment_id=e.id WHERE ce.character_id=%s AND ce.is_equipped=1", (c["id"],))
+    equips = db.many("SELECT e.*, ce.forge_level FROM character_equipment ce JOIN equipment e ON ce.equipment_id=e.id WHERE ce.character_id=%s AND ce.is_equipped=1", (c["id"],))
     weapon = equips[0] if equips else None
-    weapon_name = weapon["name"] if weapon else "巴掌"
-    weapon_atk = weapon["base_attack"] if weapon else 5
+    weapon_name = (weapon["name"] + (f"+{weapon['forge_level']}" if weapon["forge_level"] else "")) if weapon else "巴掌"
+    # 武器实际攻击 = 基础攻击 + 锻造加成（稀有度越高每级加得越多）
+    weapon_atk = game.effective_attack(weapon["base_attack"], weapon["rarity"], weapon["forge_level"]) if weapon else 5
     attrs = {k: c[f"attr_{k}"] for k in ("stamina", "energy", "eloquence", "profession", "luck")}
     # 已考下的证书技能（取主动技能名）
     cert_rows = db.many("SELECT ce.skill_unlock FROM character_certs cc JOIN certs ce ON cc.cert_code=ce.code WHERE cc.character_id=%s AND cc.status=1", (c["id"],))
@@ -515,26 +605,29 @@ def battle(zone_code: str | None = None, aid: int = Depends(current_account)):
             seg = seg.strip()
             if seg.startswith("主动"):
                 skills.append(seg.split("：", 1)[-1].strip())
-    # 玩家战斗单位（真实五维 + 武器 + 技能）
+    # 玩家战斗单位（真实五维 + 武器 + 技能，attrs 供技能属性加成取值）
     player = dict(game.combat_stats(attrs, weapon_attack=weapon_atk, level=c["level"]),
-                  name=c["name"], weapon=weapon_name, skills=skills)
-    # 心魔按场所门槛等级生成（场所最低级），越高层越强；在本场所等级段内可稳赢
+                  name=c["name"], weapon=weapon_name, skills=skills, attrs=attrs)
+    # 心魔按场所门槛等级生成（场所最低级），再按所选难度缩放；越高层越强
     zlvl = int(zone["min_level"])
     enemy = dict(game.enemy_stats(zlvl, zone), name=zone["guardian_name"],
                  weapon="办公用品", skills=[], is_foe=True)
+    game.apply_difficulty(enemy, difficulty)
     result = game.simulate_battle(player, enemy, c["seed"] + f"@{int(time.time())}")
     is_win = result["win"]
-    # 修为：胜负系数 + 越级系数（战力只做软性折扣，不再直接定胜负）
+    # 修为：胜负系数 + 越级系数 + 难度系数（战力只做软性折扣，不再直接定胜负）
     power_ratio = min(1.0, c["power_score"] / max(1, zone["recommend_power"]))
     base_exp = game.battle_exp(c["level"], int(zone["exp_factor"]))
-    exp = int(base_exp * (1.0 if is_win else 0.6) * max(0.5, power_ratio))
+    exp = int(base_exp * (1.0 if is_win else 0.6) * max(0.5, power_ratio) * diff["exp"])
     # 逐回合战报存入 reward_json（前端按时间线展示）
     reward = {"rounds": result["rounds"], "hp_me": result["hp_me"], "hp_foe": result["hp_foe"],
               "hp_me_max": result["hp_me_max"], "hp_foe_max": result["hp_foe_max"],
               "rounds_count": result["rounds_count"], "skills": skills}
     r = game.rng_for(c["seed"], f"battle@{int(time.time())}")
     drop = zone["drop_material_code"]
-    got_drop = bool(drop and (is_win or r.random() < 0.5))
+    # 掉落：胜利必掉（困难掉 2 份）；失败按难度概率掉（简单 40% / 普通 50% / 困难 70%）
+    drop_qty = diff["win_qty"] if is_win else 1
+    got_drop = bool(drop and (is_win or r.random() < diff["lose_drop"]))
     with db.tx() as cur:
         cur.execute(
             "INSERT INTO battle_logs(character_id,battle_type,opponent,is_win,exp_gain,reward_json,report_text) "
@@ -550,15 +643,18 @@ def battle(zone_code: str | None = None, aid: int = Depends(current_account)):
             cur.execute("UPDATE characters SET current_energy=current_energy-%s WHERE id=%s", (zone["energy_cost"], c["id"]))
         if got_drop:
             cur.execute(
-                "INSERT INTO character_materials(character_id,material_code,qty) VALUES(%s,%s,1) "
-                "ON DUPLICATE KEY UPDATE qty=qty+1",
-                (c["id"], drop),
+                "INSERT INTO character_materials(character_id,material_code,qty) VALUES(%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE qty=qty+%s",
+                (c["id"], drop, drop_qty, drop_qty),
             )
         add_exp(cur, c, exp)
     return {"ok": True, "zone": zone["name"], "guardian": zone["guardian_name"],
+            "difficulty": diff["cn"],
             "win": is_win, "exp": exp, "energy_cost": zone["energy_cost"],
-            "drop": drop if got_drop else None, "result": result,
-            "msg": f"{'打赢' if is_win else '不敌'}【{zone['guardian_name']}】，{result['rounds_count']}回合，修为 +{exp}"}
+            "drop": (zone.get("drop_material_name") or drop) if got_drop else None,
+            "drop_code": drop if got_drop else None, "drop_qty": drop_qty if got_drop else 0,
+            "result": result,
+            "msg": f"{'打赢' if is_win else '不敌'}【{zone['guardian_name']}】（{diff['cn']}），{result['rounds_count']}回合，修为 +{exp}"}
 
 
 @app.get("/api/battles")
@@ -581,23 +677,23 @@ def pvp(aid: int = Depends(current_account)):
     if other:
         opp_name = other["nickname"] or other["name"]
         oattrs = {k: other[f"attr_{k}"] for k in ("stamina", "energy", "eloquence", "profession", "luck")}
-        oeq = db.one("SELECT e.base_attack FROM character_equipment ce JOIN equipment e ON ce.equipment_id=e.id WHERE ce.character_id=%s AND ce.is_equipped=1 LIMIT 1", (other["id"],))
+        oeq = db.one("SELECT e.base_attack, e.rarity, ce.forge_level FROM character_equipment ce JOIN equipment e ON ce.equipment_id=e.id WHERE ce.character_id=%s AND ce.is_equipped=1 LIMIT 1", (other["id"],))
         oskill = db.many("SELECT ce.skill_unlock FROM character_certs cc JOIN certs ce ON cc.cert_code=ce.code WHERE cc.character_id=%s AND cc.status=1", (other["id"],))
         o_skills = [s["skill_unlock"].split("：")[-1].strip() for s in oskill if (s["skill_unlock"] or "").startswith("主动")]
-        enemy = dict(game.combat_stats(oattrs, weapon_attack=(oeq["base_attack"] if oeq else 5), level=other["level"]),
-                     name=opp_name, weapon="随身家伙", skills=o_skills, is_foe=True)
+        enemy = dict(game.combat_stats(oattrs, weapon_attack=(game.effective_attack(oeq["base_attack"], oeq["rarity"], oeq["forge_level"]) if oeq else 5), level=other["level"]),
+                     name=opp_name, weapon="随身家伙", skills=o_skills, is_foe=True, attrs=oattrs)
     else:
         # 无其他玩家：合成同级对手（略弱于玩家）
         a = {k: max(1, int(c[f"attr_{k}"] * 0.85)) for k in ("stamina", "energy", "eloquence", "profession", "luck")}
         enemy = dict(game.combat_stats(a, weapon_attack=5 + c["level"], level=c["level"]),
-                     name="镜像打工人", weapon="办公用品", skills=[], is_foe=True)
+                     name="镜像打工人", weapon="办公用品", skills=[], is_foe=True, attrs=a)
     # 玩家战斗单位
-    p_weapon = db.one("SELECT e.name,e.base_attack FROM character_equipment ce JOIN equipment e ON ce.equipment_id=e.id WHERE ce.character_id=%s AND ce.is_equipped=1 LIMIT 1", (c["id"],))
+    p_weapon = db.one("SELECT e.name, e.base_attack, e.rarity, ce.forge_level FROM character_equipment ce JOIN equipment e ON ce.equipment_id=e.id WHERE ce.character_id=%s AND ce.is_equipped=1 LIMIT 1", (c["id"],))
     pattrs = {k: c[f"attr_{k}"] for k in ("stamina", "energy", "eloquence", "profession", "luck")}
     pcert = db.many("SELECT ce.skill_unlock FROM character_certs cc JOIN certs ce ON cc.cert_code=ce.code WHERE cc.character_id=%s AND cc.status=1", (c["id"],))
     p_skills = [s["skill_unlock"].split("：")[-1].strip() for s in pcert if (s["skill_unlock"] or "").startswith("主动")]
-    player = dict(game.combat_stats(pattrs, weapon_attack=(p_weapon["base_attack"] if p_weapon else 5), level=c["level"]),
-                  name=c["name"], weapon=(p_weapon["name"] if p_weapon else "巴掌"), skills=p_skills)
+    player = dict(game.combat_stats(pattrs, weapon_attack=(game.effective_attack(p_weapon["base_attack"], p_weapon["rarity"], p_weapon["forge_level"]) if p_weapon else 5), level=c["level"]),
+                  name=c["name"], weapon=(p_weapon["name"] if p_weapon else "巴掌"), skills=p_skills, attrs=pattrs)
     result = game.simulate_battle(player, enemy, c["seed"] + f"@pvp@{int(time.time())}")
     is_win = result["win"]
     rep = 20 if is_win else 8
@@ -648,7 +744,9 @@ def forge(inp: ForgeIn, aid: int = Depends(current_account)):
         cur.execute("UPDATE character_equipment SET forge_level=forge_level+1 WHERE id=%s", (owned["id"],))
         cur.execute("UPDATE characters SET performance_points=performance_points-%s WHERE id=%s", (eq["forge_cost"], c["id"]))
         cur.execute("INSERT INTO points_ledger(character_id,change_type,amount,balance_after) VALUES(%s,'forge',%s,%s)", (c["id"], -eq["forge_cost"], c["performance_points"] - eq["forge_cost"]))
-    return {"ok": True, "msg": f"【{eq['name']}】锻造 +1，属性稳定提升。"}
+    per = game.FORGE_ATK_PER_LEVEL.get(int(eq["rarity"] or 1), 4)
+    new_lv = int(owned["forge_level"]) + 1
+    return {"ok": True, "msg": f"【{eq['name']}】锻造 +{new_lv}：攻击 +{per}（{eq['base_attack']} → {game.effective_attack(eq['base_attack'], eq['rarity'], new_lv)}），每级稳定 +{per}。"}
 
 
 @app.post("/api/equip/{ce_id}")
@@ -701,7 +799,11 @@ def titles(aid: int = Depends(current_account)):
 
 @app.get("/api/leaderboard")
 def leaderboard(aid: int = Depends(current_account)):
-    return db.many("SELECT name,destiny_code,level,power_score,reputation FROM characters ORDER BY power_score DESC LIMIT 20")
+    return db.many(
+        "SELECT c.name, c.destiny_code, d.name AS destiny_name, c.level, c.power_score, c.reputation "
+        "FROM characters c LEFT JOIN destinies d ON d.code=c.destiny_code "
+        "ORDER BY c.power_score DESC LIMIT 20"
+    )
 
 
 @app.get("/api/ledger")
@@ -714,9 +816,52 @@ def ledger(aid: int = Depends(current_account)):
 
 # ============ 跳蚤市场（玩家间买卖） ============
 
+@app.get("/api/warehouse")
+def warehouse(aid: int = Depends(current_account)):
+    """材料仓库：全部家当（材料/外观/未装备法宝）+ 我的在售挂单，统一在此挂单上市场。"""
+    c = get_char(aid)
+    mats = db.many(
+        "SELECT cm.material_code AS code, m.name, m.desc_text, cm.qty, m.is_tradeable "
+        "FROM character_materials cm JOIN materials m ON m.code=cm.material_code "
+        "WHERE cm.character_id=%s AND cm.qty>0 "
+        "ORDER BY m.is_tradeable DESC, cm.qty DESC", (c["id"],),
+    )
+    items = db.many(
+        "SELECT ci.item_code AS code, i.name, i.desc_text, ci.qty, i.tradeable AS is_tradeable "
+        "FROM character_items ci JOIN items i ON i.code=ci.item_code "
+        "WHERE ci.character_id=%s AND ci.qty>0 "
+        "ORDER BY i.tradeable DESC, ci.qty DESC", (c["id"],),
+    )
+    equips = db.many(
+        "SELECT ce.id, e.name, e.slot, e.rarity, e.base_attack, ce.forge_level "
+        "FROM character_equipment ce JOIN equipment e ON e.id=ce.equipment_id "
+        "WHERE ce.character_id=%s AND ce.is_equipped=0 ORDER BY ce.id DESC", (c["id"],),
+    )
+    listings = db.many(
+        "SELECT ml.id, ml.item_type, ml.item_ref, ml.quantity, ml.price, ml.listed_at, "
+        "CASE ml.item_type "
+        "  WHEN 'material' THEN (SELECT name FROM materials WHERE code=ml.item_ref) "
+        "  WHEN 'appearance' THEN (SELECT name FROM items WHERE code=ml.item_ref) "
+        "  WHEN 'equipment' THEN (SELECT name FROM equipment WHERE id=CAST(ml.item_ref AS UNSIGNED)) "
+        "END AS item_name "
+        "FROM market_listings ml WHERE ml.seller_id=%s AND ml.status=1 "
+        "ORDER BY ml.listed_at DESC", (c["id"],),
+    )
+    return {"materials": mats, "items": items, "equips": equips, "listings": listings}
+
+
 @app.get("/api/market")
 def market_list(aid: int = Depends(current_account)):
-    return db.many("SELECT ml.*,c.name seller_name FROM market_listings ml JOIN characters c ON ml.seller_id=c.id WHERE ml.status=1 ORDER BY ml.listed_at DESC LIMIT 50")
+    return db.many(
+        "SELECT ml.*, c.name seller_name, "
+        "CASE ml.item_type "
+        "  WHEN 'material' THEN (SELECT name FROM materials WHERE code=ml.item_ref) "
+        "  WHEN 'appearance' THEN (SELECT name FROM items WHERE code=ml.item_ref) "
+        "  WHEN 'equipment' THEN (SELECT name FROM equipment WHERE id=CAST(ml.item_ref AS UNSIGNED)) "
+        "END AS item_name "
+        "FROM market_listings ml JOIN characters c ON ml.seller_id=c.id "
+        "WHERE ml.status=1 ORDER BY ml.listed_at DESC LIMIT 50"
+    )
 
 
 @app.post("/api/market/list")
@@ -743,6 +888,337 @@ def market_buy(inp: MarketBuyIn, aid: int = Depends(current_account)):
 def market_cancel(listing_id: int, aid: int = Depends(current_account)):
     market.settle(listing_id,get_char(aid)["id"],cancel=True)
     return {"ok": True, "msg": "已撤单，物品已退还。"}
+
+
+# ============ 工位模块（农场式挂机打工） ============
+
+WEALTH_MULT_MAX = 0.5     # 财富倍率上限：A12 最高比基础多 50%
+COFFEE_X2 = 2             # 咖啡增益：收获×2
+WHIP_COST_ENERGY = 2      # 鞭打一次消耗精力
+WHIP_REDUCE_MIN = 10      # 鞭打一次加速分钟数
+
+
+def wealth_info(c: dict) -> dict:
+    """按累计绩效定位财富等级 A1-A12。"""
+    rows = db.many("SELECT * FROM wealth_levels ORDER BY sort_order")
+    total = c["total_performance"] or 0
+    cur = rows[0]
+    nxt = None
+    for i, w in enumerate(rows):
+        if total >= w["min_performance"]:
+            cur = w
+            nxt = rows[i + 1] if i + 1 < len(rows) else None
+    return {
+        "code": cur["code"], "name": cur["name"], "sort": cur["sort_order"],
+        "total": total, "slot_count": cur["workstation_count"],
+        "next": ({"code": nxt["code"], "name": nxt["name"],
+                  "min_performance": nxt["min_performance"],
+                  "remain": nxt["min_performance"] - total} if nxt else None),
+        "mult": round(1.0 + WEALTH_MULT_MAX * (cur["sort_order"] - 1) / 11, 4),
+    }
+
+
+def ensure_slots(cid: int, count: int):
+    """按财富等级补齐工位行（新增等级自动多出工位）。"""
+    have = {r["slot_no"] for r in db.many(
+        "SELECT slot_no FROM character_workstations WHERE character_id=%s", (cid,))}
+    with db.tx() as cur:
+        for n in range(1, count + 1):
+            if n not in have:
+                cur.execute(
+                    "INSERT IGNORE INTO character_workstations(character_id,slot_no) VALUES(%s,%s)",
+                    (cid, n))
+
+
+def slot_view(row: dict, works: dict, winfo: dict, now: datetime) -> dict:
+    """工位行 → 前端视图（动态判定 working/done）。"""
+    out = {"id": row["id"], "slot_no": row["slot_no"], "status": "idle",
+           "coffee_used": bool(row["coffee_used"]), "whip_count": row["whip_count"]}
+    if row["work_code"] and row["finish_at"]:
+        wk = works[row["work_code"]]
+        out["work"] = {"code": wk["code"], "name": wk["name"], "icon": wk["icon"],
+                       "duration_minutes": wk["duration_minutes"]}
+        out["reward_est"] = int(round(wk["base_reward"] * winfo["mult"] *
+                                      (COFFEE_X2 if row["coffee_used"] else 1)))
+        remain = int((row["finish_at"] - now).total_seconds())
+        if remain <= 0:
+            out["status"] = "done"
+        else:
+            out["status"] = "working"
+            out["remain_seconds"] = remain
+            total_sec = wk["duration_minutes"] * 60
+            out["progress"] = min(100, max(0, round((1 - remain / total_sec) * 100)))
+    return out
+
+
+@app.get("/api/workstation")
+def workstation(aid: int = Depends(current_account)):
+    c = get_char(aid)
+    winfo = wealth_info(c)
+    ensure_slots(c["id"], winfo["slot_count"])
+    works = {w["code"]: w for w in db.many("SELECT * FROM work_types")}
+    rows = db.many("SELECT * FROM character_workstations WHERE character_id=%s ORDER BY slot_no", (c["id"],))
+    now = datetime.now()
+    coffee = db.one("SELECT qty FROM character_materials WHERE character_id=%s AND material_code='coffee_bean'", (c["id"],))
+    return {
+        "wealth": winfo,
+        "slots": [slot_view(r, works, winfo, now) for r in rows],
+        "works": sorted(works.values(), key=lambda w: w["duration_minutes"]),
+        "coffee_qty": coffee["qty"] if coffee else 0,
+        "mult_step": WEALTH_MULT_MAX,
+    }
+
+
+class WorkStartIn(BaseModel):
+    work_code: str
+
+
+def _own_slot(c: dict, slot_id: int) -> dict:
+    row = db.one("SELECT * FROM character_workstations WHERE id=%s AND character_id=%s", (slot_id, c["id"]))
+    if not row:
+        raise HTTPException(404, "工位不存在")
+    return row
+
+
+@app.post("/api/work/start/{slot_id}")
+def work_start(slot_id: int, inp: WorkStartIn, aid: int = Depends(current_account)):
+    c = get_char(aid)
+    winfo = wealth_info(c)
+    ensure_slots(c["id"], winfo["slot_count"])
+    row = _own_slot(c, slot_id)
+    if row["work_code"]:
+        raise HTTPException(400, "这个工位正在干活，先收获再接新活")
+    wk = db.one("SELECT * FROM work_types WHERE code=%s", (inp.work_code,))
+    if not wk:
+        raise HTTPException(404, "工种不存在")
+    if winfo["sort"] < wk["min_wealth"]:
+        need = db.one("SELECT name FROM wealth_levels WHERE sort_order=%s", (wk["min_wealth"],))
+        raise HTTPException(400, f"【{wk['name']}】需要财富等级 {need['name']}（{wk['min_wealth']} 级）才接得动")
+    now = datetime.now()
+    with db.tx() as cur:
+        cur.execute(
+            "UPDATE character_workstations SET work_code=%s,started_at=%s,finish_at=%s,"
+            "coffee_used=0,whip_count=0 WHERE id=%s",
+            (wk["code"], now, now + timedelta(minutes=wk["duration_minutes"]), slot_id))
+    return {"ok": True, "msg": f"开工！【{wk['name']}】预计 {wk['duration_minutes']} 分钟完工，"
+                               f"预计收获 {int(round(wk['base_reward'] * winfo['mult']))} 绩效。"}
+
+
+@app.post("/api/work/collect/{slot_id}")
+def work_collect(slot_id: int, aid: int = Depends(current_account)):
+    c = get_char(aid)
+    winfo = wealth_info(c)
+    row = _own_slot(c, slot_id)
+    if not row["work_code"] or not row["finish_at"]:
+        raise HTTPException(400, "这个工位还没接活")
+    now = datetime.now()
+    if row["finish_at"] > now:
+        remain = int((row["finish_at"] - now).total_seconds() // 60) + 1
+        raise HTTPException(400, f"还没干完，还差约 {remain} 分钟（鞭打可以加速）")
+    wk = db.one("SELECT * FROM work_types WHERE code=%s", (row["work_code"],))
+    gain = int(round(wk["base_reward"] * winfo["mult"] *
+                     (COFFEE_X2 if row["coffee_used"] else 1)))
+    with db.tx() as cur:
+        cur.execute("UPDATE characters SET performance_points=performance_points+%s,"
+                    "total_performance=total_performance+%s WHERE id=%s",
+                    (gain, gain, c["id"]))
+        cur.execute("INSERT INTO points_ledger(character_id,change_type,amount,balance_after) "
+                    "VALUES(%s,'work',%s,%s)", (c["id"], gain, c["performance_points"] + gain))
+        cur.execute("UPDATE character_workstations SET work_code=NULL,started_at=NULL,finish_at=NULL,"
+                    "coffee_used=0,whip_count=0 WHERE id=%s", (slot_id,))
+    bonus = "，咖啡生效奖金翻倍！☕" if row["coffee_used"] else ""
+    return {"ok": True, "gain": gain, "msg": f"💰【{wk['name']}】发奖金 +{gain}{bonus}"}
+
+
+@app.post("/api/work/coffee/{slot_id}")
+def work_coffee(slot_id: int, aid: int = Depends(current_account)):
+    c = get_char(aid)
+    row = _own_slot(c, slot_id)
+    if not row["work_code"]:
+        raise HTTPException(400, "工位没在干活，咖啡给谁喝？")
+    if row["coffee_used"]:
+        raise HTTPException(400, "这个工位已经灌过咖啡了，一杯管一单")
+    stock = db.one("SELECT qty FROM character_materials WHERE character_id=%s AND material_code='coffee_bean'", (c["id"],))
+    if not stock or stock["qty"] < 1:
+        raise HTTPException(400, "咖啡豆不够了，去「茶水间」练级打几颗")
+    with db.tx() as cur:
+        cur.execute("UPDATE character_materials SET qty=qty-1 WHERE character_id=%s AND material_code='coffee_bean'", (c["id"],))
+        cur.execute("UPDATE character_workstations SET coffee_used=1 WHERE id=%s", (slot_id,))
+    return {"ok": True, "msg": "☕ 灌下一杯双倍浓缩，这一单收获 ×2！"}
+
+
+@app.post("/api/work/whip/{slot_id}")
+def work_whip(slot_id: int, aid: int = Depends(current_account)):
+    c = get_char(aid)
+    row = _own_slot(c, slot_id)
+    if not row["work_code"]:
+        raise HTTPException(400, "工位没在干活，别鞭尸")
+    now = datetime.now()
+    if row["finish_at"] <= now:
+        raise HTTPException(400, "已经干完了，直接收获就行")
+    if c["current_energy"] < WHIP_COST_ENERGY:
+        raise HTTPException(400, f"精力不足，鞭一次要 {WHIP_COST_ENERGY} 精力")
+    new_finish = row["finish_at"] - timedelta(minutes=WHIP_REDUCE_MIN)
+    with db.tx() as cur:
+        cur.execute("UPDATE characters SET current_energy=current_energy-%s WHERE id=%s",
+                    (WHIP_COST_ENERGY, c["id"]))
+        cur.execute("UPDATE character_workstations SET finish_at=%s,whip_count=whip_count+1 WHERE id=%s",
+                    (new_finish, slot_id))
+    remain = int((new_finish - now).total_seconds())
+    done_now = remain <= 0
+    return {"ok": True, "done_now": done_now, "remain_seconds": max(0, remain),
+            "msg": "🪢 抽了一鞭子，进度提前 10 分钟！" + ("已经完工，快去收获！" if done_now else
+                   f"还剩约 {remain // 60 + 1} 分钟完工。")}
+
+
+@app.post("/api/work/fire/{slot_id}")
+def work_fire(slot_id: int, aid: int = Depends(current_account)):
+    """炒鱿鱼：把工位上干到一半的活直接铲掉，不结算（铲除语义，咖啡不退）。"""
+    c = get_char(aid)
+    row = _own_slot(c, slot_id)
+    if not row["work_code"]:
+        raise HTTPException(400, "工位本来就没活，炒不了")
+    now = datetime.now()
+    if row["finish_at"] <= now:
+        raise HTTPException(400, "已经干完了，收获不香吗？别炒了")
+    wk = db.one("SELECT name FROM work_types WHERE code=%s", (row["work_code"],))
+    with db.tx() as cur:
+        cur.execute("UPDATE character_workstations SET work_code=NULL,started_at=NULL,finish_at=NULL,"
+                    "coffee_used=0,whip_count=0 WHERE id=%s", (slot_id,))
+    note = "，这杯咖啡算是白灌了 ☹️" if row["coffee_used"] else ""
+    return {"ok": True, "msg": f"🪓 已把【{wk['name']}】炒了，工位 {row['slot_no']} 恢复空闲，本单绩效不结算{note}"}
+
+
+# ---- 一键批量操作 ----
+
+def _slots_of(c: dict) -> list:
+    return db.many("SELECT * FROM character_workstations WHERE character_id=%s ORDER BY slot_no", (c["id"],))
+
+
+@app.post("/api/work/collect_all")
+def work_collect_all(aid: int = Depends(current_account)):
+    """一键发奖金：所有完工工位一起结算。"""
+    c = get_char(aid)
+    winfo = wealth_info(c)
+    now = datetime.now()
+    done = [r for r in _slots_of(c) if r["work_code"] and r["finish_at"] and r["finish_at"] <= now]
+    if not done:
+        raise HTTPException(400, "没有完工的活，发了寂寞")
+    total, count, names = 0, 0, []
+    with db.tx() as cur:
+        for r in done:
+            wk = db.one("SELECT * FROM work_types WHERE code=%s", (r["work_code"],))
+            gain = int(round(wk["base_reward"] * winfo["mult"] * (COFFEE_X2 if r["coffee_used"] else 1)))
+            cur.execute("UPDATE characters SET performance_points=performance_points+%s,"
+                        "total_performance=total_performance+%s WHERE id=%s", (gain, gain, c["id"]))
+            cur.execute("INSERT INTO points_ledger(character_id,change_type,amount,balance_after) "
+                        "VALUES(%s,'work',%s,%s)", (c["id"], gain, c["performance_points"] + total + gain))
+            cur.execute("UPDATE character_workstations SET work_code=NULL,started_at=NULL,finish_at=NULL,"
+                        "coffee_used=0,whip_count=0 WHERE id=%s", (r["id"],))
+            total += gain
+            count += 1
+            names.append(wk["name"])
+    dbl = "（含咖啡翻倍）" if any(r["coffee_used"] for r in done) else ""
+    return {"ok": True, "count": count, "gain": total,
+            "msg": f"💰 给 {count} 个工位发了奖金{dbl}，共 +{total} 绩效：{'、'.join(names[:5])}{'等' if count > 5 else ''}"}
+
+
+@app.post("/api/work/coffee_all")
+def work_coffee_all(aid: int = Depends(current_account)):
+    """一键喝咖啡：给所有没灌咖啡的在干工位各灌一杯（有多少豆灌多少）。"""
+    c = get_char(aid)
+    stock = db.one("SELECT qty FROM character_materials WHERE character_id=%s AND material_code='coffee_bean'", (c["id"],))
+    beans = stock["qty"] if stock else 0
+    if beans < 1:
+        raise HTTPException(400, "咖啡豆不够了，去「茶水间」练级打几颗")
+    targets = [r for r in _slots_of(c) if r["work_code"] and not r["coffee_used"]]
+    if not targets:
+        raise HTTPException(400, "所有在干的工位都已经灌过咖啡了")
+    n = 0
+    with db.tx() as cur:
+        for r in targets:
+            if n >= beans:
+                break
+            cur.execute("UPDATE character_materials SET qty=qty-1 WHERE character_id=%s AND material_code='coffee_bean'", (c["id"],))
+            cur.execute("UPDATE character_workstations SET coffee_used=1 WHERE id=%s", (r["id"],))
+            n += 1
+    if n < len(targets):
+        return {"ok": True, "count": n, "msg": f"☕ 灌了 {n} 杯（咖啡豆只剩 {n} 颗），这些单收获 ×2；其余 {len(targets)-n} 个没豆了"}
+    return {"ok": True, "count": n, "msg": f"☕ 给 {n} 个在干的工位各灌了一杯双倍浓缩，收获全部 ×2！"}
+
+
+@app.post("/api/work/whip_all")
+def work_whip_all(aid: int = Depends(current_account)):
+    """一键鞭打：给所有在干工位各抽一鞭（每鞭 -10 分钟、耗 2 精力，精力不够为止）。"""
+    c = get_char(aid)
+    targets = [r for r in _slots_of(c)
+               if r["work_code"] and r["finish_at"] and r["finish_at"] > datetime.now()]
+    if not targets:
+        raise HTTPException(400, "没有正在干活的工位可鞭")
+    n = 0
+    with db.tx() as cur:
+        for r in targets:
+            row = db.one("SELECT current_energy FROM characters WHERE id=%s", (c["id"],))
+            if row["current_energy"] < WHIP_COST_ENERGY:
+                break
+            cur.execute("UPDATE characters SET current_energy=current_energy-%s WHERE id=%s",
+                        (WHIP_COST_ENERGY, c["id"]))
+            cur.execute("UPDATE character_workstations SET finish_at=finish_at-INTERVAL %s MINUTE,"
+                        "whip_count=whip_count+1 WHERE id=%s", (WHIP_REDUCE_MIN, r["id"]))
+            n += 1
+    msg = f"🪢 给 {n} 个工位各抽了一鞭，每单提前 {WHIP_REDUCE_MIN} 分钟（耗 {n*WHIP_COST_ENERGY} 精力）"
+    if n < len(targets):
+        msg += f"；{len(targets)-n} 个因精力不足没鞭成"
+    return {"ok": True, "count": n, "msg": msg + "！"}
+
+
+@app.post("/api/work/fire_all")
+def work_fire_all(aid: int = Depends(current_account)):
+    """一键炒鱿鱼：把所有干到一半的活全铲掉（完工的不动，等着发奖金）。"""
+    c = get_char(aid)
+    now = datetime.now()
+    targets = [r for r in _slots_of(c) if r["work_code"] and r["finish_at"] and r["finish_at"] > now]
+    if not targets:
+        raise HTTPException(400, "没有干到一半的活可炒")
+    wasted_coffee = sum(1 for r in targets if r["coffee_used"])
+    with db.tx() as cur:
+        for r in targets:
+            cur.execute("UPDATE character_workstations SET work_code=NULL,started_at=NULL,finish_at=NULL,"
+                        "coffee_used=0,whip_count=0 WHERE id=%s", (r["id"],))
+    note = f"，{wasted_coffee} 杯咖啡白灌了 ☹️" if wasted_coffee else ""
+    return {"ok": True, "count": len(targets),
+            "msg": f"🪓 一口气炒了 {len(targets)} 个工位的鱿鱼，全部恢复空闲，绩效不结算{note}"}
+
+
+@app.post("/api/work/start_all")
+def work_start_all(inp: WorkStartIn, aid: int = Depends(current_account)):
+    """一键接活：所有空闲工位接同一份工（等级不够的自动跳过）。"""
+    c = get_char(aid)
+    winfo = wealth_info(c)
+    ensure_slots(c["id"], winfo["slot_count"])
+    wk = db.one("SELECT * FROM work_types WHERE code=%s", (inp.work_code,))
+    if not wk:
+        raise HTTPException(404, "工种不存在")
+    idle = [r for r in _slots_of(c) if not r["work_code"]]
+    if not idle:
+        raise HTTPException(400, "没有空闲工位，先发奖金或炒鱿鱼腾地方")
+    now = datetime.now()
+    n, skipped = 0, 0
+    with db.tx() as cur:
+        for r in idle:
+            if winfo["sort"] < wk["min_wealth"]:
+                skipped += 1
+                continue
+            cur.execute("UPDATE character_workstations SET work_code=%s,started_at=%s,finish_at=%s,"
+                        "coffee_used=0,whip_count=0 WHERE id=%s",
+                        (wk["code"], now, now + timedelta(minutes=wk["duration_minutes"]), r["id"]))
+            n += 1
+    if n == 0:
+        need = db.one("SELECT name FROM wealth_levels WHERE sort_order=%s", (wk["min_wealth"],))
+        raise HTTPException(400, f"【{wk['name']}】需要财富等级 {need['name']}（{wk['min_wealth']} 级），一个工位都接不动")
+    low = f"（{skipped} 个低级工位跳过）" if skipped else ""
+    return {"ok": True, "count": n,
+            "msg": f"📋 {n} 个空闲工位全部接下【{wk['name']}】{low}，预计 {wk['duration_minutes']} 分钟后发奖金"}
 
 
 @app.get("/api/health")

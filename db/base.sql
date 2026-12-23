@@ -421,7 +421,7 @@ SELECT
   c.name              AS 角色名,
   d.name              AS 命格,
   c.level             AS 修为等级,
-  c.realm_code        AS 境界,
+  r.name              AS 境界,
   j.name              AS 职业方向,
   c.performance_points AS 绩效,
   c.reputation        AS 声望,
@@ -433,6 +433,7 @@ SELECT
   c.updated_at        AS 最近成长时间
 FROM characters c
 LEFT JOIN destinies d ON c.destiny_code = d.code
+LEFT JOIN realms r ON c.realm_code = r.code
 LEFT JOIN jobs j ON c.job_code = j.code;
 
 -- 战力榜视图

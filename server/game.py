@@ -161,6 +161,33 @@ def power_score(level: int, attrs: dict, cert_count: int, equip_attack: int) -> 
     return int(base + stat + cert_count * 15 + equip_attack * 3)
 
 
+# ---------- 锻造加成（确定性）：每锻一级按稀有度固定加攻击，无赌性 ----------
+# 稀有度 1 地摊货 / 2 正品 / 3 定制 / 4 传说 → 每级 +4 / +6 / +10 / +15 攻击
+FORGE_ATK_PER_LEVEL = {1: 4, 2: 6, 3: 10, 4: 15}
+
+
+def effective_attack(base_attack: int, rarity: int, forge_level: int) -> int:
+    """装备实际攻击力 = 基础攻击 + 锻造等级 × 稀有度每级加成。"""
+    return int(base_attack) + FORGE_ATK_PER_LEVEL.get(int(rarity or 1), 4) * int(forge_level or 0)
+
+
+# ---------- 难度选择：简单/普通/困难，影响心魔强度、修为与掉落 ----------
+DIFFICULTY = {
+    "easy":   {"cn": "简单", "hp": 0.85, "atk": 0.80, "df": 0.80, "exp": 0.7, "lose_drop": 0.4, "win_qty": 1},
+    "normal": {"cn": "普通", "hp": 1.00, "atk": 1.00, "df": 1.00, "exp": 1.0, "lose_drop": 0.5, "win_qty": 1},
+    "hard":   {"cn": "困难", "hp": 1.20, "atk": 1.25, "df": 1.15, "exp": 1.6, "lose_drop": 0.7, "win_qty": 2},
+}
+
+
+def apply_difficulty(enemy: dict, difficulty: str) -> dict:
+    """按难度缩放心魔属性：血量/攻击/防御；暴击闪避技能率不变。"""
+    d = DIFFICULTY.get(difficulty, DIFFICULTY["normal"])
+    enemy["hp_max"] = max(1, int(enemy["hp_max"] * d["hp"]))
+    enemy["attack"] = max(1, int(enemy["attack"] * d["atk"]))
+    enemy["defense"] = round(enemy["defense"] * d["df"], 1)
+    return enemy
+
+
 # ---------- 回合制战斗引擎（Q宠乐斗式，胜负由真实属性决定） ----------
 # 五维 → 战斗属性映射（文档 §9.2 扩展）
 #   体力 → HP上限 + 防御    精力 → 闪避 + 行动
@@ -192,17 +219,48 @@ def enemy_stats(level: int, zone: dict) -> dict:
         "luck": max(1, base - 1),
     }
     # 心魔武器约同级玩家的 7 成，给养成留出稳定优势空间
-    return combat_stats(attrs, weapon_attack=int((g // 3 + level) * 0.7), level=level)
+    st = combat_stats(attrs, weapon_attack=int((g // 3 + level) * 0.7), level=level)
+    st["attrs"] = attrs  # 供技能属性加成取值
+    return st
+
+
+# 功法属性搭配：主动技能触发时追加「属性×系数」的属性伤害（治疗技为回复）。
+# 触发率仍由口才统一决定；属性伤害部分暴击时同样 ×1.6。
+SKILL_SCALE = {
+    # 专业系（攻击手）：吃得痛
+    "报表直击": ("profession", 2.0),
+    "键盘连击": ("profession", 2.5),
+    "架构重构": ("profession", 3.0),
+    # 体力系（血牛/贴脸流）
+    "安全帽盾": ("stamina", 2.5),
+    "颠勺三连": ("stamina", 3.0),
+    # 精力系（速攻流）
+    "规则压制": ("energy", 2.5),
+    "闪电送单": ("energy", 3.0),
+    # 口才系（嘴炮流）
+    "法条压制": ("eloquence", 2.5),
+    "板书鼓舞": ("eloquence", 3.0),
+    # 运气系（欧皇流）
+    "K线预判": ("luck", 3.0),
+    # 治疗技：回复 体力×8，并轻补一刀（×1.2，不吃属性加成）
+    "回血处方": ("stamina", 8.0),
+}
+HEAL_SKILL = "回血处方"
+ATTR_CN = {"stamina": "体力", "energy": "精力", "eloquence": "口才",
+           "profession": "专业", "luck": "运气"}
 
 
 def _one_hit(attacker: dict, defender: dict, r: random.Random,
              skills: list[str] | None = None) -> dict:
-    """单次出手：闪避 → 技能 → 暴击 → 伤害，返回一条回合明细。"""
+    """单次出手：闪避 → 技能 → 暴击 → 伤害，返回一条回合明细。
+
+    技能伤害 = (攻击×浮动×1.5×暴击) + 属性×系数×(暴击×1.6) − 对方防御
+    """
     name = attacker["name"]
     side = "foe" if attacker.get("is_foe") else "me"
     # 闪避
     if r.random() < defender["dodge"]:
-        return {"side": side, "type": "dodge",
+        return {"side": side, "type": "dodge", "heal": 0,
                 "text": f"{defender['name']} 身形一晃，躲过了这招！", "dmg": 0}
     # 技能触发
     skill = None
@@ -210,19 +268,30 @@ def _one_hit(attacker: dict, defender: dict, r: random.Random,
         skill = r.choice(skills)
     crit = r.random() < attacker["crit"]
     raw = attacker["attack"] * r.uniform(0.9, 1.1)
+    heal = 0
+    attr_bonus = 0
+    scale = SKILL_SCALE.get(skill) if skill else None
     if skill:
-        raw *= 1.5
+        raw *= 1.2 if skill == HEAL_SKILL else 1.5
     if crit:
         raw *= 1.6
-    dmg = max(1, int(raw - defender["defense"]))
-    if skill:
+    if scale and skill != HEAL_SKILL:
+        av = (attacker.get("attrs") or {}).get(scale[0], 0)
+        attr_bonus = int(av * scale[1] * (1.6 if crit else 1.0))
+    dmg = max(1, int(raw + attr_bonus - defender["defense"]))
+    if skill == HEAL_SKILL:
+        heal = int((attacker.get("attrs") or {}).get("stamina", 0) * scale[1])
+        text = f"{name} 发动【{skill}】，妙手回春回复 {heal} 点血量，顺手补了 {dmg} 点伤害。"
+    elif scale:
+        text = f"{name} 发动【{skill}】，{ATTR_CN[scale[0]]}之力灌注招式（+{attr_bonus}），造成 {dmg} 点伤害。"
+    elif skill:
         text = f"{name} 发动【{skill}】，一套连招行云流水，造成 {dmg} 点伤害。"
     elif crit:
         text = f"{name} 瞅准破绽，正中要害！暴击造成 {dmg} 点伤害。"
     else:
         text = f"{name} 挥动【{attacker.get('weapon','巴掌')}】，造成 {dmg} 点伤害。"
     return {"side": side, "type": "skill" if skill else ("crit" if crit else "hit"),
-            "skill": skill, "dmg": dmg, "text": text}
+            "skill": skill, "dmg": dmg, "heal": heal, "text": text}
 
 
 def simulate_battle(player: dict, enemy: dict, seed: str,
@@ -241,6 +310,8 @@ def simulate_battle(player: dict, enemy: dict, seed: str,
         # 玩家出手
         hit = _one_hit(p, e, r, p.get("skills"))
         e["hp"] -= hit["dmg"]
+        if hit.get("heal"):
+            p["hp"] = min(p["hp_max"], p["hp"] + hit["heal"])
         hit.update(round=rnd, hp_me=p["hp"], hp_foe=max(0, e["hp"]))
         rounds.append(hit)
         if e["hp"] <= 0:
@@ -249,6 +320,8 @@ def simulate_battle(player: dict, enemy: dict, seed: str,
         # 敌人出手
         hit = _one_hit(e, p, r, e.get("skills"))
         p["hp"] -= hit["dmg"]
+        if hit.get("heal"):
+            e["hp"] = min(e["hp_max"], e["hp"] + hit["heal"])
         hit.update(round=rnd, hp_me=max(0, p["hp"]), hp_foe=max(0, e["hp"]))
         rounds.append(hit)
         if p["hp"] <= 0:

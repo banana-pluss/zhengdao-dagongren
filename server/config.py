@@ -14,5 +14,6 @@ PBKDF2_ITER = 600_000
 SESSION_KEY = bytes.fromhex(os.environ["SESSION_KEY"])
 if len(SESSION_KEY) < 32 or not DB_PASSWORD:
     raise RuntimeError("Incomplete server environment")
-TEST_ACCOUNTS = frozenset()
+# 本地测试账号：精力无限（上线前务必清空，勿把测试名单提交到生产）
+TEST_ACCOUNTS = frozenset({"mmm", "mmmm"})
 TEST_ENERGY = 999999999

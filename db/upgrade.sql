@@ -34,11 +34,12 @@ UPDATE `certs` SET `exam_cost` = CASE `tier`
 -- ------------------------------------------------------------
 ALTER TABLE `realms`
   CHANGE COLUMN `action_points` `energy_bonus` TINYINT NOT NULL DEFAULT 0
-  COMMENT '精力上限增量（原行动点基数）：实习生0/正式员工20/主管40/经理60/总监80/VP100';
+  COMMENT '精力上限增量（原行动点基数）：实习生0/正式员工20/主管40/经理60/总监80/VP100/打工人之神120';
 
 UPDATE `realms` SET `energy_bonus` = CASE `code`
   WHEN 'intern' THEN 0 WHEN 'staff' THEN 20 WHEN 'supervisor' THEN 40
-  WHEN 'manager' THEN 60 WHEN 'director' THEN 80 WHEN 'vp' THEN 100 ELSE 0 END;
+  WHEN 'manager' THEN 60 WHEN 'director' THEN 80 WHEN 'vp' THEN 100
+  WHEN 'god' THEN 120 ELSE 0 END;
 
 -- ------------------------------------------------------------
 -- 4. 新增：签到记录表（每日签到流水，可追溯连签）
@@ -74,7 +75,7 @@ CREATE TABLE IF NOT EXISTS `training_zones` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_code` (`code`),
   KEY `idx_level` (`min_level`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='练级场所配置（按等级固定，唯一修为来源）';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='练级场所配置（按等级固定，唯一修为来源）';
 
 INSERT INTO `training_zones` (`code`,`name`,`min_level`,`max_level`,`guardian_name`,`exp_factor`,`recommend_power`,`drop_material_code`,`energy_cost`,`sort_order`) VALUES
 ('zone_cubicle', '工位秘境',   1, 10, '卡纸纸灵',       45, 100,  'paperclip',  20, 1),
@@ -111,3 +112,79 @@ ALTER TABLE `battle_logs`
 -- 字段本身为字符串，无需改结构；此处仅记录约定。
 
 SELECT '迁移完成：签到字段 + 考证定价 + 练级场所表 + 6个场所 + 6种材料 + PvP零修为约束' AS result;
+
+-- ============================================================
+-- 9. 工位模块（农场式挂机打工）：财富等级 + 工种 + 工位状态
+-- ============================================================
+
+-- 9.1 characters：累计获得绩效（财富等级依据，只增不减）
+ALTER TABLE `characters`
+  ADD COLUMN `total_performance` BIGINT NOT NULL DEFAULT 0 COMMENT '累计获得绩效（财富等级A1-A12依据）';
+
+UPDATE `characters` c
+SET c.`total_performance` = (
+  SELECT COALESCE(SUM(pl.amount),0) FROM `points_ledger` pl
+  WHERE pl.character_id = c.id AND pl.amount > 0
+);
+
+-- 9.2 财富等级 A1-A12：每升一级多 1 个工位（A1 两个，A12 十三个）
+CREATE TABLE IF NOT EXISTS `wealth_levels` (
+  `code` VARCHAR(8) NOT NULL COMMENT '等级编码 A1..A12',
+  `sort_order` INT NOT NULL DEFAULT 1 COMMENT '序号1-12',
+  `name` VARCHAR(32) NOT NULL COMMENT '称号',
+  `min_performance` BIGINT NOT NULL DEFAULT 0 COMMENT '累计绩效门槛',
+  `workstation_count` INT NOT NULL DEFAULT 2 COMMENT '可用工位数',
+  PRIMARY KEY (`code`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='财富等级（决定工位数量）';
+
+INSERT INTO `wealth_levels` (`code`,`sort_order`,`name`,`min_performance`,`workstation_count`) VALUES
+('A1', 1,  '月光实习生', 0,           2),
+('A2', 2,  '精算学徒',   2000,        3),
+('A3', 3,  '铜牌社畜',   10000,       4),
+('A4', 4,  '银牌社畜',   50000,       5),
+('A5', 5,  '金牌社畜',   200000,      6),
+('A6', 6,  '部门卷王',   800000,      7),
+('A7', 7,  '公司卷王',   3000000,     8),
+('A8', 8,  '行业卷王',   10000000,    9),
+('A9', 9,  '绩效狂魔',   30000000,    10),
+('A10',10, '打工宗师',   100000000,   11),
+('A11',11, '年薪传说',   300000000,   12),
+('A12',12, '打工皇帝',   1000000000,  13)
+ON DUPLICATE KEY UPDATE `name`=VALUES(`name`), `min_performance`=VALUES(`min_performance`), `workstation_count`=VALUES(`workstation_count`);
+
+-- 9.3 工种配置：时间越长绩效越多，高级工种需要更高财富等级
+CREATE TABLE IF NOT EXISTS `work_types` (
+  `code` VARCHAR(32) NOT NULL,
+  `name` VARCHAR(32) NOT NULL,
+  `icon` VARCHAR(8) NOT NULL DEFAULT '💼',
+  `duration_minutes` INT NOT NULL,
+  `base_reward` BIGINT NOT NULL,
+  `min_wealth` INT NOT NULL DEFAULT 1 COMMENT '需要的财富等级序号',
+  PRIMARY KEY (`code`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='工种配置（不同时长不同绩效）';
+
+INSERT INTO `work_types` (`code`,`name`,`icon`,`duration_minutes`,`base_reward`,`min_wealth`) VALUES
+('tidy',     '整理工位', '🧹', 5,    15,    1),
+('report',   '填写周报', '📝', 15,   50,    1),
+('print',    '跑腿打印', '🖨', 30,   110,   2),
+('excel',    '熬制表格', '📊', 60,   250,   3),
+('ppt',      '深夜做PPT','📽', 120,  550,   4),
+('overtime', '通宵上线', '🌙', 240,  1200,  5),
+('codeship', '闭关写代码','💻', 480, 3000,  7)
+ON DUPLICATE KEY UPDATE `name`=VALUES(`name`), `duration_minutes`=VALUES(`duration_minutes`), `base_reward`=VALUES(`base_reward`), `min_wealth`=VALUES(`min_wealth`);
+
+-- 9.4 工位状态：每个角色最多 13 个工位，按财富等级逐步开放
+CREATE TABLE IF NOT EXISTS `character_workstations` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `character_id` BIGINT UNSIGNED NOT NULL,
+  `slot_no` INT NOT NULL COMMENT '工位序号 1..N',
+  `work_code` VARCHAR(32) NULL COMMENT '当前工种',
+  `started_at` DATETIME NULL,
+  `finish_at` DATETIME NULL,
+  `coffee_used` TINYINT NOT NULL DEFAULT 0 COMMENT '咖啡增益：收获×2',
+  `whip_count` INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_char_slot` (`character_id`,`slot_no`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='工位状态（农场式挂机打工）';
+
+SELECT '迁移完成：工位模块（财富等级A1-A12 + 7种工种 + 工位状态表）' AS result;

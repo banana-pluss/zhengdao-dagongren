@@ -43,12 +43,13 @@ export const api = {
 
   signin: () => request('/signin', { method: 'POST' }),
   zones: () => request('/zones'),
+  energyPill: () => request('/energy/pill', { method: 'POST' }),
 
   certs: () => request('/certs'),
   exam: (code) => request(`/exam/${code}`, { method: 'POST' }),
   changeJob: (code) => request(`/change-job/${code}`, { method: 'POST' }),
 
-  battle: (zoneCode) => request('/battle', { method: 'POST', params: zoneCode ? { zone_code: zoneCode } : null }),
+  battle: (zoneCode, difficulty) => request('/battle', { method: 'POST', params: { zone_code: zoneCode || undefined, difficulty: difficulty || 'normal' } }),
   battles: () => request('/battles'),
   pvp: () => request('/pvp', { method: 'POST' }),
 
@@ -62,7 +63,20 @@ export const api = {
   leaderboard: () => request('/leaderboard'),
   ledger: () => request('/ledger'),
 
+  workstation: () => request('/workstation'),
+  workStart: (slotId, workCode) => request(`/work/start/${slotId}`, { method: 'POST', body: { work_code: workCode } }),
+  workCollect: (slotId) => request(`/work/collect/${slotId}`, { method: 'POST' }),
+  workCoffee: (slotId) => request(`/work/coffee/${slotId}`, { method: 'POST' }),
+  workWhip: (slotId) => request(`/work/whip/${slotId}`, { method: 'POST' }),
+  workFire: (slotId) => request(`/work/fire/${slotId}`, { method: 'POST' }),
+  workCollectAll: () => request('/work/collect_all', { method: 'POST' }),
+  workCoffeeAll: () => request('/work/coffee_all', { method: 'POST' }),
+  workWhipAll: () => request('/work/whip_all', { method: 'POST' }),
+  workFireAll: () => request('/work/fire_all', { method: 'POST' }),
+  workStartAll: (workCode) => request('/work/start_all', { method: 'POST', body: { work_code: workCode } }),
+
   market: () => request('/market'),
+  warehouse: () => request('/warehouse'),
   marketList: (data) => request('/market/list', { method: 'POST', body: data }),
   marketBuy: (listing_id) => request('/market/buy', { method: 'POST', body: { listing_id } }),
   marketCancel: (id) => request(`/market/cancel/${id}`, { method: 'POST' }),

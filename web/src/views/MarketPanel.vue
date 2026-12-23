@@ -56,8 +56,8 @@ async function cancel(id) {
     <div v-for="m in store.market" :key="m.id" class="item-row">
       <div class="item-emoji">📦</div>
       <div class="item-main">
-        <div class="item-title">{{ m.item_ref }} ×{{ m.quantity }}</div>
-        <div class="item-desc">{{ m.seller_name }} 挂单 · {{ m.item_type }}</div>
+        <div class="item-title">{{ m.item_name || m.item_ref }} ×{{ m.quantity }}</div>
+        <div class="item-desc">{{ m.seller_name }} 挂单 · {{ { material:'材料', equipment:'装备', appearance:'外观' }[m.item_type] || m.item_type }}</div>
       </div>
       <div style="font-weight:800;color:var(--gold);margin-right:10px">{{ m.price }} 绩效</div>
       <button v-if="m.seller_id === store.state.id" class="btn small ghost" @click="cancel(m.id)">撤单</button>

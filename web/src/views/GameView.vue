@@ -2,13 +2,15 @@
 import { ref, onMounted, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { useGameStore } from '../stores/game'
-import { getToken } from '../api'
+import { getToken, api } from '../api'
 import TodayPanel from './TodayPanel.vue'
+import WorkstationPanel from './WorkstationPanel.vue'
 import CertsPanel from './CertsPanel.vue'
 import EquipPanel from './EquipPanel.vue'
 import BattlePanel from './BattlePanel.vue'
 import StoryPanel from './StoryPanel.vue'
 import MarketPanel from './MarketPanel.vue'
+import WarehousePanel from './WarehousePanel.vue'
 import LedgerPanel from './LedgerPanel.vue'
 import SettingsPanel from './SettingsPanel.vue'
 
@@ -43,17 +45,37 @@ onMounted(async () => {
 
 const nav = [
   { key: 'today', icon: '⚡', label: '今日修行' },
+  { key: 'workstation', icon: '🏢', label: '工位摸鱼' },
   { key: 'ledger', icon: '📜', label: '修为台账' },
   { key: 'certs', icon: '📖', label: '功法秘籍' },
   { key: 'equip', icon: '🎒', label: '法宝仓库' },
   { key: 'battle', icon: '⚔️', label: '交手实录' },
   { key: 'story', icon: '📖', label: '江湖轶事' },
+  { key: 'warehouse', icon: '📦', label: '材料仓库' },
   { key: 'market', icon: '🏪', label: '跳蚤市场' },
   { key: 'settings', icon: '⚙️', label: '设置' },
 ]
 
-const panels = { today: TodayPanel, ledger: LedgerPanel, certs: CertsPanel, equip: EquipPanel, battle: BattlePanel, story: StoryPanel, market: MarketPanel, settings: SettingsPanel }
+const panels = { today: TodayPanel, workstation: WorkstationPanel, ledger: LedgerPanel, certs: CertsPanel, equip: EquipPanel, battle: BattlePanel, story: StoryPanel, warehouse: WarehousePanel, market: MarketPanel, settings: SettingsPanel }
 const ActivePanel = computed(() => panels[tab.value])
+
+// 精力丹：花 200 绩效点回 50 精力
+const pillBusy = ref(false)
+const pillMsg = ref('')
+let pillTimer = null
+async function takePill() {
+  if (pillBusy.value) return
+  pillBusy.value = true
+  try {
+    const r = await api.energyPill()
+    pillMsg.value = r.msg || '吃下精力丹'
+    await store.loadMe()
+  } catch (e) { pillMsg.value = e.message } finally {
+    pillBusy.value = false
+    clearTimeout(pillTimer)
+    pillTimer = setTimeout(() => { pillMsg.value = '' }, 3000)
+  }
+}
 </script>
 
 <template>
@@ -100,6 +122,8 @@ const ActivePanel = computed(() => panels[tab.value])
         <span class="stat-pill">绩效 <b>{{ store.state.performance_points }}</b></span>
         <span class="stat-pill">声望 <b>{{ store.state.reputation }}</b></span>
         <span class="stat-pill">精力 <b>{{ store.state.is_test_account ? '∞ 测试号' : `${store.state.current_energy}/${store.state.max_energy || store.state.derived.energy_max}` }}</b></span>
+        <button v-if="!store.state.is_test_account" class="pill-btn" :disabled="pillBusy" @click="takePill" title="花 200 绩效点回 50 精力">💊 精力丹 200</button>
+        <span v-if="pillMsg" class="pill-msg">{{ pillMsg }}</span>
       </div>
       <button class="icon-btn" @click="router.push('/disguise'); store.disguise = true" title="空格键也可切换">🙈 伪装</button>
     </div>
