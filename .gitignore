@@ -1,0 +1,46 @@
+# Local configuration, access credentials and server backups
+.env
+.env.*
+!.env.example
+*.env
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+.ssh/
+.npmrc
+.my.cnf
+.netrc
+backups/
+*.sql.gz
+*.sql.bak
+*.dump
+*.sqlite*
+*.sql
+!db/base.sql
+!db/upgrade.sql
+
+# Local dependency directories and generated files
+node_modules/
+dist/
+build/
+release/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.local/
+*.log
+*.tar.gz
+*.zip
+*.whl
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

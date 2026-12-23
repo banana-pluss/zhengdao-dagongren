@@ -1,0 +1,28 @@
+[Unit]
+Description=Zhengdao Dagongren (Vue + FastAPI)
+Wants=mysql.service
+After=network.target mysql.service
+[Service]
+Type=simple
+User=zhengdao
+Group=zhengdao
+WorkingDirectory=/opt/zhengdao/current/server
+EnvironmentFile=/etc/zhengdao/app.env
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/zhengdao/venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8326 --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1 --no-access-log --limit-concurrency 90 --timeout-keep-alive 5
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+MemoryMax=768M
+[Install]
+WantedBy=multi-user.target

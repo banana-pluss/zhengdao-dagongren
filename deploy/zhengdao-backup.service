@@ -1,0 +1,7 @@
+[Unit]
+Description=Zhengdao game MySQL backup
+After=mysql.service
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/zhengdao/current/deploy/backup.sh
+UMask=0077
